@@ -1,0 +1,342 @@
+name: Build unsigned IPA
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Write project files
+        run: |
+          mkdir -p App Widget Shared
+          cat > project.yml <<'EOF_FILE'
+          name: FocusQueue
+          options:
+            bundleIdPrefix: com.yourname
+            deploymentTarget:
+              iOS: "17.0"
+          targets:
+            FocusQueue:
+              type: application
+              platform: iOS
+              sources: [App, Shared]
+              info:
+                path: App/Info.plist
+                properties:
+                  NSSupportsLiveActivities: true
+                  UILaunchScreen: {}
+              settings:
+                PRODUCT_BUNDLE_IDENTIFIER: com.yourname.focusqueue
+              dependencies:
+                - target: FocusWidget
+            FocusWidget:
+              type: app-extension
+              platform: iOS
+              sources: [Widget, Shared]
+              info:
+                path: Widget/Info.plist
+                properties:
+                  NSExtension:
+                    NSExtensionPointIdentifier: com.apple.widgetkit-extension
+              settings:
+                PRODUCT_BUNDLE_IDENTIFIER: com.yourname.focusqueue.widget
+          EOF_FILE
+          cat > Shared/Shared.swift <<'EOF_FILE'
+          import ActivityKit
+          import AppIntents
+          import Foundation
+          import UserNotifications
+
+          let focusDuration: TimeInterval = 40 * 60
+
+          struct Reminder: Identifiable, Codable, Hashable {
+              var id = UUID()
+              var subject: String
+              var detail: String
+              var points: Int
+              var done: Bool = false
+
+              init(subject: String, detail: String, points: Int) {
+                  self.subject = subject; self.detail = detail; self.points = points
+              }
+              // Keeps tasks saved by the previous version (which had no "done" field).
+              init(from d: Decoder) throws {
+                  let c = try d.container(keyedBy: CodingKeys.self)
+                  id = try c.decode(UUID.self, forKey: .id)
+                  subject = try c.decode(String.self, forKey: .subject)
+                  detail = try c.decode(String.self, forKey: .detail)
+                  points = try c.decode(Int.self, forKey: .points)
+                  done = try c.decodeIfPresent(Bool.self, forKey: .done) ?? false
+              }
+          }
+
+          enum Store {
+              static func load() -> [Reminder] {
+                  guard let d = UserDefaults.standard.data(forKey: "items") else { return [] }
+                  return (try? JSONDecoder().decode([Reminder].self, from: d)) ?? []
+              }
+              static func save(_ items: [Reminder]) {
+                  UserDefaults.standard.set(try? JSONEncoder().encode(items), forKey: "items")
+              }
+
+              /// Marks done and schedules a "verify" notification today at 18:30 (21:30 on Mondays).
+              static func markDone(_ id: UUID) {
+                  var items = load()
+                  guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+                  items[i].done = true
+                  save(items)
+                  scheduleVerify(items[i])
+              }
+
+              static func undo(_ id: UUID) {
+                  var items = load()
+                  guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+                  items[i].done = false
+                  save(items)
+                  UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["verify-\(id)"])
+              }
+
+              static func scheduleVerify(_ r: Reminder) {
+                  let cal = Calendar.current
+                  let now = Date()
+                  let isMonday = cal.component(.weekday, from: now) == 2
+                  var target = cal.date(bySettingHour: isMonday ? 21 : 18, minute: 30, second: 0, of: now)!
+                  if target <= now { target = now.addingTimeInterval(60) } // already past: remind in 1 min
+                  let c = UNMutableNotificationContent()
+                  c.title = "Verify: \(r.subject)"
+                  c.body = r.detail.isEmpty ? "Check that this task is really done." : r.detail
+                  c.sound = .default
+                  UNUserNotificationCenter.current().add(UNNotificationRequest(
+                      identifier: "verify-\(r.id)", content: c,
+                      trigger: UNTimeIntervalNotificationTrigger(timeInterval: target.timeIntervalSince(now), repeats: false)))
+              }
+          }
+
+          struct FocusAttributes: ActivityAttributes {
+              struct ContentState: Codable, Hashable {
+                  var endDate: Date?   // nil = not started yet
+              }
+              var id: String
+              var subject: String
+              var detail: String
+          }
+
+          /// Tapped on the Lock Screen: starts the 40-minute timer.
+          struct StartFocusIntent: LiveActivityIntent {
+              static var title: LocalizedStringResource = "Start"
+              init() {}
+              func perform() async throws -> some IntentResult {
+                  let end = Date().addingTimeInterval(focusDuration)
+                  for a in Activity<FocusAttributes>.activities {
+                      await a.update(.init(state: .init(endDate: end), staleDate: end))
+                      let c = UNMutableNotificationContent()
+                      c.title = "Time's up: \(a.attributes.subject)"
+                      c.body = "40 minutes are up. Mark it done or pick your next task."
+                      c.sound = .default
+                      try? await UNUserNotificationCenter.current().add(
+                          UNNotificationRequest(identifier: "focus-end", content: c,
+                              trigger: UNTimeIntervalNotificationTrigger(timeInterval: focusDuration, repeats: false)))
+                  }
+                  return .result()
+              }
+          }
+
+          /// Lock Screen "Done": marks the task done and clears the Lock Screen.
+          struct EndFocusIntent: LiveActivityIntent {
+              static var title: LocalizedStringResource = "Done"
+              init() {}
+              func perform() async throws -> some IntentResult {
+                  UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["focus-end"])
+                  for a in Activity<FocusAttributes>.activities {
+                      if let id = UUID(uuidString: a.attributes.id) { Store.markDone(id) }
+                      await a.end(nil, dismissalPolicy: .immediate)
+                  }
+                  return .result()
+              }
+          }
+          EOF_FILE
+          cat > App/App.swift <<'EOF_FILE'
+          import SwiftUI
+          import ActivityKit
+          import UserNotifications
+
+          /// Parses lines like: subject:details|ignored|5|ignored
+          func parse(_ text: String) -> [Reminder] {
+              text.split(whereSeparator: \.isNewline).compactMap { line in
+                  let parts = line.split(separator: "|", omittingEmptySubsequences: false)
+                      .map { $0.trimmingCharacters(in: .whitespaces) }
+                  guard let first = parts.first, !first.isEmpty else { return nil }
+                  let sd = first.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                  let points = parts.count > 2 ? Int(parts[2].filter(\.isNumber)) ?? 0 : 0
+                  return Reminder(subject: sd[0], detail: sd.count > 1 ? sd[1] : "", points: points)
+              }
+          }
+
+          @main
+          struct FocusQueueApp: App {
+              init() { UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in } }
+              var body: some Scene { WindowGroup { ContentView() } }
+          }
+
+          struct ContentView: View {
+              @AppStorage("items") private var stored = Data()
+              @AppStorage("activeID") private var activeID = ""
+              @State private var input = ""
+
+              var items: [Reminder] { (try? JSONDecoder().decode([Reminder].self, from: stored)) ?? [] }
+              var todo: [Reminder] { items.filter { !$0.done }.sorted { $0.points > $1.points } }
+              var done: [Reminder] { items.filter(\.done).sorted { $0.points > $1.points } }
+
+              var body: some View {
+                  NavigationStack {
+                      List {
+                          Section("Add (one per line)") {
+                              TextEditor(text: $input).frame(minHeight: 90).font(.callout.monospaced())
+                              Button("Add") { Store.save(items + parse(input)); input = "" }
+                                  .disabled(input.isEmpty)
+                          }
+                          Section("To do — by importance") {
+                              ForEach(todo) { r in row(r) }
+                          }
+                          if !done.isEmpty {
+                              Section("Done") {
+                                  ForEach(done) { r in row(r) }
+                              }
+                          }
+                      }
+                      .navigationTitle("Focus Queue")
+                  }
+              }
+
+              @ViewBuilder func row(_ r: Reminder) -> some View {
+                  HStack {
+                      Button { r.done ? Store.undo(r.id) : complete(r) } label: {
+                          Image(systemName: r.done ? "checkmark.circle.fill" : "circle")
+                              .font(.title2).foregroundStyle(r.done ? .green : .secondary)
+                      }.buttonStyle(.borderless)
+
+                      Button { if !r.done { show(r) } } label: {
+                          HStack {
+                              VStack(alignment: .leading) {
+                                  Text(r.subject).bold().strikethrough(r.done)
+                                  if !r.detail.isEmpty { Text(r.detail).font(.caption).foregroundStyle(.secondary) }
+                              }
+                              Spacer()
+                              Text("\(r.points) pts").font(.caption.bold())
+                                  .padding(6).background(.orange.opacity(0.2), in: Capsule())
+                              if activeID == r.id.uuidString { Image(systemName: "lock.fill").foregroundStyle(.orange) }
+                          }
+                      }.tint(.primary).buttonStyle(.borderless)
+
+                      Button { delete(r) } label: { Image(systemName: "trash").foregroundStyle(.red) }
+                          .buttonStyle(.borderless)
+                  }
+                  .opacity(r.done ? 0.5 : 1)
+                  .swipeActions(edge: .leading) {
+                      Button(r.done ? "Undo" : "Done") { r.done ? Store.undo(r.id) : complete(r) }.tint(.green)
+                  }
+                  .swipeActions { Button("Delete", role: .destructive) { delete(r) } }
+                  .contextMenu {
+                      Button(r.done ? "Mark as not done" : "Mark as done", systemImage: "checkmark") {
+                          r.done ? Store.undo(r.id) : complete(r)
+                      }
+                      Button("Delete", systemImage: "trash", role: .destructive) { delete(r) }
+                  }
+              }
+
+              func complete(_ r: Reminder) {
+                  Store.markDone(r.id)
+                  if activeID == r.id.uuidString { endActivity() }
+              }
+
+              func delete(_ r: Reminder) {
+                  Store.save(items.filter { $0.id != r.id })
+                  UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["verify-\(r.id)"])
+                  if activeID == r.id.uuidString { endActivity() }
+              }
+
+              func endActivity() {
+                  activeID = ""
+                  UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["focus-end"])
+                  Task { for a in Activity<FocusAttributes>.activities { await a.end(nil, dismissalPolicy: .immediate) } }
+              }
+
+              func show(_ r: Reminder) {
+                  Task {
+                      for a in Activity<FocusAttributes>.activities { await a.end(nil, dismissalPolicy: .immediate) }
+                      _ = try? Activity.request(
+                          attributes: FocusAttributes(id: r.id.uuidString, subject: r.subject, detail: r.detail),
+                          content: .init(state: .init(endDate: nil), staleDate: nil))
+                      activeID = r.id.uuidString
+                  }
+              }
+          }
+          EOF_FILE
+          cat > Widget/Widget.swift <<'EOF_FILE'
+          import WidgetKit
+          import SwiftUI
+          import ActivityKit
+          import AppIntents
+
+          @main
+          struct FocusWidgetBundle: WidgetBundle {
+              var body: some Widget { FocusLiveActivity() }
+          }
+
+          struct FocusLiveActivity: Widget {
+              var body: some WidgetConfiguration {
+                  ActivityConfiguration(for: FocusAttributes.self) { ctx in
+                      LockView(attr: ctx.attributes, state: ctx.state)
+                          .padding().activityBackgroundTint(.black.opacity(0.6))
+                  } dynamicIsland: { ctx in
+                      DynamicIsland {
+                          DynamicIslandExpandedRegion(.bottom) { LockView(attr: ctx.attributes, state: ctx.state) }
+                      } compactLeading: {
+                          Image(systemName: "timer")
+                      } compactTrailing: {
+                          if let end = ctx.state.endDate {
+                              Text(timerInterval: Date()...end, countsDown: true).monospacedDigit().frame(width: 44)
+                          } else { Text("Ready") }
+                      } minimal: { Image(systemName: "timer") }
+                  }
+              }
+          }
+
+          struct LockView: View {
+              let attr: FocusAttributes
+              let state: FocusAttributes.ContentState
+              var body: some View {
+                  HStack {
+                      VStack(alignment: .leading, spacing: 4) {
+                          Text(attr.subject).font(.headline)
+                          if !attr.detail.isEmpty { Text(attr.detail).font(.subheadline).foregroundStyle(.secondary) }
+                          if let end = state.endDate {
+                              Text(timerInterval: Date()...end, countsDown: true)
+                                  .font(.title.monospacedDigit().bold()).foregroundStyle(.orange)
+                          }
+                      }
+                      Spacer()
+                      if state.endDate == nil {
+                          Button(intent: StartFocusIntent()) { Label("Start", systemImage: "play.fill") }.tint(.orange)
+                      } else {
+                          Button(intent: EndFocusIntent()) { Label("Done", systemImage: "checkmark") }.tint(.green)
+                      }
+                  }
+              }
+          }
+          EOF_FILE
+
+      - name: Generate Xcode project
+        run: brew install xcodegen && xcodegen
+      - name: Build IPA
+        run: |
+          xcodebuild -project FocusQueue.xcodeproj -scheme FocusQueue \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          mkdir Payload && cp -R build/Build/Products/Release-iphoneos/FocusQueue.app Payload/
+          zip -qr FocusQueue.ipa Payload
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: FocusQueue build ${{ github.run_number }}
+          files: FocusQueue.ipa
